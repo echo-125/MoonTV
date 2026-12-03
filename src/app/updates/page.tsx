@@ -170,10 +170,14 @@ function UpdateCard({
   item,
   onMove,
   variant = 'week',
+  isNavigating = false,
+  onNavigate,
 }: {
   item: UpdateItem;
   onMove: (key: string, position: MovePosition) => void;
   variant?: ViewMode;
+  isNavigating?: boolean;
+  onNavigate?: (key: string) => void;
 }) {
   const watched = item.watchedEpisode ?? 0;
   const remaining = Math.max(0, item.totalEpisodes - watched);
@@ -183,7 +187,8 @@ function UpdateCard({
     <div className='group/card relative min-w-0'>
       <Link
         href={`/play?source=${encodeURIComponent(item.source)}&id=${encodeURIComponent(item.id)}&title=${encodeURIComponent(item.title)}&year=${encodeURIComponent(item.year || '')}`}
-        className='block min-w-0 focus:outline-none'
+        onClick={() => onNavigate?.(item.key)}
+        className='block min-w-0 transition-transform active:scale-[0.98] focus:outline-none'
       >
         <div className='relative aspect-[3/4] w-full overflow-hidden rounded-lg bg-gray-100 shadow-sm transition-shadow group-hover/card:shadow-md group-focus-visible/card:ring-2 group-focus-visible/card:ring-green-500 dark:bg-gray-800'>
           {item.cover ? (
@@ -198,6 +203,11 @@ function UpdateCard({
           ) : (
             <div className='flex h-full items-center justify-center text-xs text-gray-400'>
               暂无海报
+            </div>
+          )}
+          {isNavigating && (
+            <div className='absolute inset-0 z-20 flex items-center justify-center bg-black/45 backdrop-blur-[1px]'>
+              <RefreshCw className='h-6 w-6 animate-spin text-white' />
             </div>
           )}
           <span className='absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/75 to-transparent px-2 pb-1.5 pt-4 text-[11px] font-medium text-white'>
@@ -257,10 +267,14 @@ function DaySection({
   weekday,
   items,
   onMove,
+  navigatingKey,
+  onNavigate,
 }: {
   weekday: (typeof WEEKDAYS)[number];
   items: UpdateItem[];
   onMove: (key: string, position: MovePosition) => void;
+  navigatingKey: string | null;
+  onNavigate: (key: string) => void;
 }) {
   const isToday = weekday.value === todayWeekday();
   return (
@@ -285,7 +299,12 @@ function DaySection({
         <ul className='grid grid-cols-3 gap-x-3 gap-y-4 xl:grid-cols-1 xl:gap-y-5'>
           {items.map((item) => (
             <li key={item.key} className='min-w-0'>
-              <UpdateCard item={item} onMove={onMove} />
+              <UpdateCard
+                item={item}
+                onMove={onMove}
+                isNavigating={navigatingKey === item.key}
+                onNavigate={onNavigate}
+              />
             </li>
           ))}
         </ul>
@@ -308,6 +327,8 @@ export default function UpdatesPage() {
   const [error, setError] = useState('');
   const [selectedWeekday, setSelectedWeekday] = useState(todayWeekday);
   const [viewMode, setViewMode] = useState<ViewMode>('week');
+  const [navigatingKey, setNavigatingKey] = useState<string | null>(null);
+  const rawItemsRef = useRef<UpdateItem[]>([]);
 
   const isLocalStorageMode = useCallback(
     () =>
@@ -448,8 +469,12 @@ export default function UpdatesPage() {
     else setLoading(true);
     try {
       const data = await fetchUpdatesData(force);
+      const nextOrder = data.order ?? [];
+      if (nextOrder.length === 0) {
+        rawItemsRef.current = data.items;
+      }
       setItems(data.items);
-      setOrder(data.order ?? []);
+      setOrder(nextOrder);
       setRefreshedAt(data.refreshedAt);
     } catch (err) {
       setError(err instanceof Error ? err.message : '获取更新失败，请稍后重试');
@@ -511,12 +536,17 @@ export default function UpdatesPage() {
   );
 
   const resetOrder = useCallback(async () => {
+    const hasRawSnapshot = rawItemsRef.current.length > 0;
+    if (hasRawSnapshot) {
+      setItems(rawItemsRef.current);
+    }
     const ok = await submitOrder([], { order: [] });
-    if (!ok) return;
+    if (!ok || hasRawSnapshot) return;
     const seq = orderSeqRef.current;
     try {
       const data = await fetchUpdatesData(false);
       if (seq === orderSeqRef.current) {
+        rawItemsRef.current = data.items;
         setItems(data.items);
         setOrder(data.order ?? []);
         setRefreshedAt(data.refreshedAt);
@@ -685,7 +715,14 @@ export default function UpdatesPage() {
             {recent.length > 0 ? (
               <div className='grid grid-cols-3 gap-x-3 gap-y-5 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 2xl:grid-cols-8'>
                 {recent.map((item) => (
-                  <UpdateCard key={item.key} item={item} onMove={moveItem} variant='recent' />
+                  <UpdateCard
+                    key={item.key}
+                    item={item}
+                    onMove={moveItem}
+                    variant='recent'
+                    isNavigating={navigatingKey === item.key}
+                    onNavigate={setNavigatingKey}
+                  />
                 ))}
               </div>
             ) : (
@@ -722,6 +759,8 @@ export default function UpdatesPage() {
                   weekday={day}
                   items={scheduled.filter((item) => itemWeekdays(item).includes(day.value))}
                   onMove={moveItem}
+                  navigatingKey={navigatingKey}
+                  onNavigate={setNavigatingKey}
                 />
               ))}
             </div>
@@ -731,7 +770,13 @@ export default function UpdatesPage() {
                 <p className='mt-1 text-xs text-gray-400'>这些收藏暂未匹配到 Bangumi 播出安排；检查到的新集数仍会保留。</p>
                 <div className='mt-5 grid grid-cols-2 gap-x-3 gap-y-5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 2xl:grid-cols-8'>
                   {unscheduled.map((item) => (
-                    <UpdateCard key={item.key} item={item} onMove={moveItem} />
+                    <UpdateCard
+                      key={item.key}
+                      item={item}
+                      onMove={moveItem}
+                      isNavigating={navigatingKey === item.key}
+                      onNavigate={setNavigatingKey}
+                    />
                   ))}
                 </div>
               </section>
@@ -742,7 +787,13 @@ export default function UpdatesPage() {
                 <p className='mt-1 text-xs text-gray-400'>源站备注为「已完结」的收藏，不再占据每周排播格。</p>
                 <div className='mt-5 grid grid-cols-3 gap-x-3 gap-y-5 sm:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 2xl:grid-cols-10'>
                   {finished.map((item) => (
-                    <UpdateCard key={item.key} item={item} onMove={moveItem} />
+                    <UpdateCard
+                      key={item.key}
+                      item={item}
+                      onMove={moveItem}
+                      isNavigating={navigatingKey === item.key}
+                      onNavigate={setNavigatingKey}
+                    />
                   ))}
                 </div>
               </section>
