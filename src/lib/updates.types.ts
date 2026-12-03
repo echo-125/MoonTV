@@ -24,6 +24,10 @@ export interface UpdateItem {
   matchStatus: UpdateMatchStatus;
   /** 星期结论的可信来源；前端用来区分权威排期与推断。 */
   scheduleSource: ScheduleSource;
+  /** 最近一次尝试匹配 Bangumi 排期的时间戳（毫秒），用于对未命中项做冷却避免重复检索。 */
+  scheduleCheckedAt?: number;
+  /** Bangumi 条目声明的总集数，用于交叉判断是否已完结；0 表示未知。 */
+  bangumiEpisodes?: number;
   /** 源站最后入库时间（毫秒）；0 表示源站没有给出时间。 */
   sourceUpdatedAt: number;
   /** 源站 vod_remarks 原文，如「更新至第109集」「已完结」。 */

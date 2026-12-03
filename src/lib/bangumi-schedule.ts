@@ -17,6 +17,7 @@ const BANGUMI_HOSTS = ['https://api.bgm.tv', 'https://bgmapi.anibt.net'];
 let preferredHostIndex = 0;
 const REQUEST_TIMEOUT_MS = 10_000;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_SEARCH_CACHE = 500;
 const SEARCH_CONCURRENCY = 4;
 
 interface CalendarGroup {
@@ -189,6 +190,16 @@ async function loadSearch(title: string): Promise<BangumiCandidate[]> {
         (!('type' in candidate) || (candidate as { type?: number }).type === 2)
     );
   });
+  if (searchCache.size >= MAX_SEARCH_CACHE) {
+    for (const [key, entry] of Array.from(searchCache.entries())) {
+      if (entry.expiresAt <= now) searchCache.delete(key);
+    }
+    while (searchCache.size >= MAX_SEARCH_CACHE) {
+      const oldestKey = searchCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      searchCache.delete(oldestKey);
+    }
+  }
   searchCache.set(cacheKey, { expiresAt: now + CACHE_TTL_MS, promise });
   try {
     return await promise;

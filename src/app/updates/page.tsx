@@ -41,6 +41,8 @@ const LOCAL_ORDER_KEY = 'moontv_updates_order';
 
 /** 「最近更新」只看 7 天内有动静的收藏，避免把整份收藏都列出来。 */
 const RECENT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+/** localStorage 模式下，未匹配到 Bangumi 的条目冷却 24 小时后再试。 */
+const LOCAL_UNMATCHED_RETRY_MS = 24 * 60 * 60 * 1000;
 
 type Schedule = Pick<
   UpdateItem,
@@ -50,7 +52,9 @@ type Schedule = Pick<
   | 'bangumiTitle'
   | 'matchStatus'
   | 'scheduleSource'
->;
+> & {
+  checkedAt?: number;
+};
 
 type ViewMode = 'week' | 'recent';
 
@@ -314,7 +318,7 @@ export default function UpdatesPage() {
     []
   );
 
-  const loadLocalUpdates = useCallback(async () => {
+  const loadLocalUpdates = useCallback(async (force = false) => {
     const [favorites, records] = await Promise.all([
       getAllFavorites(),
       getAllPlayRecords(),
@@ -364,7 +368,14 @@ export default function UpdatesPage() {
       schedules = {};
     }
 
-    const missing = sourceItems.filter((item) => !schedules[item.key]);
+    const now = Date.now();
+    const missing = sourceItems.filter((item) => {
+      const cached = schedules[item.key];
+      if (!cached) return true;
+      if (cached.weekday) return false;
+      if (force) return true;
+      return !cached.checkedAt || now - cached.checkedAt >= LOCAL_UNMATCHED_RETRY_MS;
+    });
     if (missing.length > 0) {
       const response = await fetch('/api/updates/schedules', {
         method: 'POST',
@@ -383,7 +394,25 @@ export default function UpdatesPage() {
       });
       if (!response.ok) throw new Error('获取播出安排失败');
       const data = await response.json();
-      schedules = { ...schedules, ...data.schedules };
+      const returned = (data.schedules ?? {}) as Record<string, Schedule>;
+      const checkedAt = Date.now();
+      const nextSchedules = { ...schedules };
+      for (const item of missing) {
+        if (returned[item.key]) {
+          nextSchedules[item.key] = { ...returned[item.key], checkedAt };
+        } else {
+          nextSchedules[item.key] = {
+            weekday: null,
+            weekdays: [],
+            bangumiId: null,
+            bangumiTitle: null,
+            matchStatus: 'unmatched',
+            scheduleSource: null,
+            checkedAt,
+          };
+        }
+      }
+      schedules = nextSchedules;
       localStorage.setItem(LOCAL_SCHEDULES_KEY, JSON.stringify(schedules));
     }
 
@@ -403,18 +432,22 @@ export default function UpdatesPage() {
     } satisfies UpdatesResponse;
   }, []);
 
+  const fetchUpdatesData = useCallback(
+    async (force = false): Promise<UpdatesResponse> => {
+      if (isLocalStorageMode()) return loadLocalUpdates(force);
+      const response = await fetch(`/api/updates${force ? '?refresh=1' : ''}`);
+      if (!response.ok) throw new Error(`获取更新失败 (${response.status})`);
+      return (await response.json()) as UpdatesResponse;
+    },
+    [isLocalStorageMode, loadLocalUpdates]
+  );
+
   const loadUpdates = useCallback(async (force = false) => {
     setError('');
     if (force) setRefreshing(true);
     else setLoading(true);
     try {
-      const data = isLocalStorageMode()
-        ? await loadLocalUpdates()
-        : await (async () => {
-          const response = await fetch(`/api/updates${force ? '?refresh=1' : ''}`);
-          if (!response.ok) throw new Error(`获取更新失败 (${response.status})`);
-          return await response.json() as UpdatesResponse;
-        })();
+      const data = await fetchUpdatesData(force);
       setItems(data.items);
       setOrder(data.order ?? []);
       setRefreshedAt(data.refreshedAt);
@@ -424,7 +457,7 @@ export default function UpdatesPage() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [isLocalStorageMode, loadLocalUpdates]);
+  }, [fetchUpdatesData]);
 
   useEffect(() => {
     loadUpdates();
@@ -436,44 +469,71 @@ export default function UpdatesPage() {
   );
 
   // moveItem 需要当前展示顺序（而不是原始 items 顺序）作为合并基准，
-  // 放进 ref 里避免每次排序都重建回调。
+  // 放进 ref 里避免每次排序都重建回调；orderSeqRef 防止快速连点时旧响应回写覆盖新顺序。
   const orderedItemsRef = useRef<UpdateItem[]>([]);
   orderedItemsRef.current = orderedItems;
+  const orderSeqRef = useRef(0);
 
   /** 手动排序只影响展示顺序，不动快照本身。 */
-  const persistOrder = useCallback(
-    async (next: string[]) => {
-      setOrder(next);
+  const submitOrder = useCallback(
+    async (optimistic: string[], payload: Record<string, unknown>): Promise<boolean> => {
+      const seq = ++orderSeqRef.current;
+      setOrder(optimistic);
       setOrderSaving(true);
       try {
         if (isLocalStorageMode()) {
-          writeLocalOrder(next);
+          writeLocalOrder(optimistic);
         } else {
           const response = await fetch('/api/updates/order', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ order: next }),
+            body: JSON.stringify(payload),
           });
           if (!response.ok) throw new Error('保存排序失败');
           const data = await response.json();
-          if (Array.isArray(data.order)) setOrder(data.order);
+          if (seq === orderSeqRef.current && Array.isArray(data.order)) {
+            setOrder(data.order);
+          }
         }
+        return true;
       } catch (err) {
-        setError(err instanceof Error ? err.message : '保存排序失败');
+        if (seq === orderSeqRef.current) {
+          setError(err instanceof Error ? err.message : '保存排序失败');
+        }
+        return false;
       } finally {
-        setOrderSaving(false);
+        if (seq === orderSeqRef.current) {
+          setOrderSaving(false);
+        }
       }
     },
     [isLocalStorageMode]
   );
 
+  const resetOrder = useCallback(async () => {
+    const ok = await submitOrder([], { order: [] });
+    if (!ok) return;
+    const seq = orderSeqRef.current;
+    try {
+      const data = await fetchUpdatesData(false);
+      if (seq === orderSeqRef.current) {
+        setItems(data.items);
+        setOrder(data.order ?? []);
+        setRefreshedAt(data.refreshedAt);
+      }
+    } catch {
+      // 顺序已在后端/localStorage 重置成功，忽略无感重拉失败。
+    }
+  }, [fetchUpdatesData, submitOrder]);
+
   const moveItem = useCallback(
     (key: string, position: MovePosition) => {
       const keys = orderedItemsRef.current.map((item) => item.key);
       if (keys.length === 0) return;
-      void persistOrder(moveInOrder(order, keys, key, position));
+      const optimistic = moveInOrder(order, keys, key, position);
+      void submitOrder(optimistic, { move: key, position, keys });
     },
-    [order, persistOrder]
+    [order, submitOrder]
   );
 
   // 已完结的收藏不再占周历格：没有「下一集」可等，留在表里只会把当天的排播挤散。
@@ -543,7 +603,7 @@ export default function UpdatesPage() {
               <button
                 type='button'
                 data-testid='reset-order'
-                onClick={() => void persistOrder([])}
+                onClick={() => void resetOrder()}
                 disabled={orderSaving}
                 className='inline-flex h-10 items-center justify-center gap-2 rounded-full border border-gray-300 bg-white px-4 text-sm text-gray-600 transition hover:border-gray-400 hover:text-gray-800 disabled:cursor-not-allowed disabled:opacity-60 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-300'
               >
@@ -638,7 +698,7 @@ export default function UpdatesPage() {
           </section>
         ) : (
           <>
-            <div className='scrollbar-hide -mx-1 mb-5 flex gap-2 overflow-x-auto px-1 pb-1 lg:hidden' aria-label='选择星期'>
+            <div className='scrollbar-hide -mx-1 mb-5 flex gap-2 overflow-x-auto px-1 pb-1 xl:hidden' aria-label='选择星期'>
               {WEEKDAYS.map((day) => (
                 <button
                   key={day.value}

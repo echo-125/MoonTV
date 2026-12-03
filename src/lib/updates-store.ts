@@ -4,8 +4,11 @@ import type { RedisClientType } from 'redis';
 import { createRedisClient } from './redis-base.db';
 import type { UpdatesOrder, UpdatesSnapshot } from './updates.types';
 
-/** 快照保留 6 小时；过期后页面会重新回源核对集数。 */
+/** 缓存新鲜度窗口（6 小时）；超过后会自动回源，但快照本身仍长期保留作集数基线。 */
 export const UPDATES_CACHE_SECONDS = 6 * 60 * 60;
+
+/** 快照在存储中的物理保留期（90 天），避免跨天访问丢失基线导致漏报「新」集数。 */
+export const UPDATES_SNAPSHOT_TTL_SECONDS = 90 * 24 * 60 * 60;
 
 export function updatesStorageKey(username: string): string {
   return `u:${username}:updates`;
@@ -93,12 +96,12 @@ export async function writeUpdatesSnapshot(
   const key = updatesStorageKey(username);
 
   if (type === 'upstash') {
-    await getUpstashClient().set(key, snapshot, { ex: UPDATES_CACHE_SECONDS });
+    await getUpstashClient().set(key, snapshot, { ex: UPDATES_SNAPSHOT_TTL_SECONDS });
     return;
   }
 
   const client = await getRedisClient(type);
-  await client.set(key, JSON.stringify(snapshot), { EX: UPDATES_CACHE_SECONDS });
+  await client.set(key, JSON.stringify(snapshot), { EX: UPDATES_SNAPSHOT_TTL_SECONDS });
 }
 
 /** 读取用户手动排序；没有时返回空顺序。 */

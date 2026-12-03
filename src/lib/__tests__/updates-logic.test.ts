@@ -3,6 +3,7 @@ import {
   candidateWeekday,
   candidateWeekdays,
 } from '@/lib/bangumi-schedule';
+import type { UpdateItem } from '@/lib/updates.types';
 import {
   BangumiCandidate,
   compareEpisodeCounts,
@@ -17,8 +18,10 @@ import {
   parseRemark,
   parseWeekdayText,
   resolveEpisodeCount,
+  resolveFinishedStatus,
   sortByManualOrder,
   splitFavoriteKey,
+  syncCachedItems,
 } from '@/lib/updates-logic';
 import { parseSourceTime } from '@/lib/vod-metadata';
 
@@ -197,6 +200,8 @@ describe('parseRemark', () => {
     expect(parseRemark('已完结')).toEqual({ episodes: null, finished: true });
     expect(parseRemark('全集').finished).toBe(true);
     expect(parseRemark('全12集')).toEqual({ episodes: 12, finished: true });
+    expect(parseRemark('12集全')).toEqual({ episodes: 12, finished: true });
+    expect(parseRemark('24集全')).toEqual({ episodes: 24, finished: true });
   });
 
   it('空备注与无数字备注不返回集数', () => {
@@ -447,5 +452,126 @@ describe('candidateTotalEpisodes', () => {
   it('缺失或非法时返回 0', () => {
     expect(candidateTotalEpisodes({ id: 1, name: 'x' })).toBe(0);
     expect(candidateTotalEpisodes({ id: 1, name: 'x', eps: 0 })).toBe(0);
+  });
+});
+
+describe('resolveFinishedStatus', () => {
+  const now = 1_700_000_000_000;
+  const fifteenDaysAgo = now - 15 * 24 * 60 * 60 * 1000;
+  const twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000;
+
+  it('备注声明完结时直接返回 true', () => {
+    expect(
+      resolveFinishedStatus({
+        remarkFinished: true,
+        totalEpisodes: 12,
+        bangumiEpisodes: 0,
+        sourceUpdatedAt: twoDaysAgo,
+        now,
+      })
+    ).toBe(true);
+  });
+
+  it('集数追平 Bangumi 总集数且超过 14 天未更新时辅助判完结', () => {
+    expect(
+      resolveFinishedStatus({
+        remarkFinished: false,
+        totalEpisodes: 12,
+        bangumiEpisodes: 12,
+        sourceUpdatedAt: fifteenDaysAgo,
+        now,
+      })
+    ).toBe(true);
+  });
+
+  it('刚追平总集数但在 14 天内不提前判完结', () => {
+    expect(
+      resolveFinishedStatus({
+        remarkFinished: false,
+        totalEpisodes: 12,
+        bangumiEpisodes: 12,
+        sourceUpdatedAt: twoDaysAgo,
+        now,
+      })
+    ).toBe(false);
+  });
+
+  it('多季合并总集数大于 Bangumi 单季总集数时不误判完结', () => {
+    expect(
+      resolveFinishedStatus({
+        remarkFinished: false,
+        totalEpisodes: 109,
+        bangumiEpisodes: 26,
+        sourceUpdatedAt: fifteenDaysAgo,
+        now,
+      })
+    ).toBe(false);
+  });
+});
+
+describe('syncCachedItems', () => {
+  const baseItem = (overrides: Partial<UpdateItem>): UpdateItem => ({
+    key: 'bfzy+1',
+    source: 'bfzy',
+    id: '1',
+    title: 'Test',
+    year: '2026',
+    cover: '',
+    sourceName: 'bfzy',
+    totalEpisodes: 12,
+    previousEpisodes: 10,
+    watchedEpisode: 10,
+    hasUpdate: true,
+    updatedAt: 1000,
+    weekday: 3,
+    weekdays: [3],
+    bangumiId: 100,
+    bangumiTitle: 'Test',
+    matchStatus: 'matched',
+    scheduleSource: 'calendar',
+    sourceUpdatedAt: 1000,
+    remark: '',
+    isFinished: false,
+    duplicateOf: null,
+    error: null,
+    ...overrides,
+  });
+
+  const fav = (origin: 'vod' | 'live' = 'vod') => ({
+    total_episodes: 12,
+    title: 'Test',
+    year: '2026',
+    cover: '',
+    source_name: 'bfzy',
+    save_time: 100,
+    search_title: 'Test',
+    origin,
+  });
+
+  it('过滤已取消收藏与直播项，并同步最新已看集数与追平状态', () => {
+    const items = [
+      baseItem({ key: 'bfzy+1', totalEpisodes: 12, hasUpdate: true, watchedEpisode: 10 }),
+      baseItem({ key: 'bfzy+2', totalEpisodes: 12, hasUpdate: true, watchedEpisode: 8 }),
+      baseItem({ key: 'bfzy+deleted', totalEpisodes: 12, hasUpdate: true }),
+      baseItem({ key: 'live+1', totalEpisodes: 1, hasUpdate: false }),
+    ];
+    const synced = syncCachedItems(
+      items,
+      {
+        'bfzy+1': fav('vod'),
+        'bfzy+2': fav('vod'),
+        'live+1': fav('live'),
+      },
+      {
+        'bfzy+1': { index: 12 },
+        'bfzy+2': { index: 9 },
+      }
+    );
+
+    expect(synced.map((i) => i.key)).toEqual(['bfzy+1', 'bfzy+2']);
+    expect(synced[0].watchedEpisode).toBe(12);
+    expect(synced[0].hasUpdate).toBe(false);
+    expect(synced[1].watchedEpisode).toBe(9);
+    expect(synced[1].hasUpdate).toBe(true);
   });
 });

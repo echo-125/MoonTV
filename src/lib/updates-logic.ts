@@ -99,20 +99,76 @@ export interface RemarkSignals {
 
 /**
  * 解析采集站的 vod_remarks。
- * 实测形态：「更新至第109集」「第189集」「更新至12集」「更新至第08集」「已完结」。
+ * 实测形态：「更新至第109集」「第189集」「更新至12集」「更新至第08集」「已完结」「12集全」。
  * vod_isend / vod_total 在实测里全为 0 或与真实集数矛盾，只有 remarks 可信。
  */
 export function parseRemark(remark: string): RemarkSignals {
   const text = (remark || '').trim();
   if (!text) return { episodes: null, finished: false };
 
-  const finished = /完结|全集|全\s*\d+\s*集|已完/.test(text);
+  const finished = /完结|全集|全\s*\d+\s*集|\d+\s*集全|已完/.test(text);
   const match = /第?\s*(\d{1,4})\s*集/.exec(text);
   const episodes = match ? Number(match[1]) : null;
   if (episodes !== null && (!Number.isInteger(episodes) || episodes <= 0)) {
     return { episodes: null, finished };
   }
   return { episodes, finished };
+}
+
+const FINISHED_STALE_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
+/**
+ * 综合判定是否已完结：
+ * 1. 源站备注明确写明完结；
+ * 2. 否则仅当集数恰好追平 Bangumi 声明总集数、且源站已超过 14 天未再更新时才辅助判完结
+ *    （不用 `>=` 是因为长篇年番常被采集站合并多季，总集数远超单季 Bangumi 条目）。
+ */
+export function resolveFinishedStatus(input: {
+  remarkFinished: boolean;
+  totalEpisodes: number;
+  bangumiEpisodes?: number | null;
+  sourceUpdatedAt: number;
+  now?: number;
+}): boolean {
+  if (input.remarkFinished) return true;
+  const declared = input.bangumiEpisodes ?? 0;
+  if (
+    declared > 0 &&
+    input.totalEpisodes === declared &&
+    input.sourceUpdatedAt > 0
+  ) {
+    const now = input.now ?? Date.now();
+    return now - input.sourceUpdatedAt >= FINISHED_STALE_WINDOW_MS;
+  }
+  return false;
+}
+
+/**
+ * 缓存命中时用最新收藏列表与播放记录校准快照：
+ * - 移除已取消收藏的条目；
+ * - 同步最新 watchedEpisode，用户追平后立即消掉「新」角标。
+ */
+export function syncCachedItems(
+  items: UpdateItem[],
+  favorites: Record<string, FavoriteUpdateInput>,
+  playRecords: Record<string, { index?: number }>
+): UpdateItem[] {
+  const result: UpdateItem[] = [];
+  for (const item of items) {
+    const favorite = favorites[item.key];
+    if (!favorite || favorite.origin === 'live') continue;
+    const watchedEpisode = playRecords[item.key]?.index ?? null;
+    const watchedUpToDate =
+      watchedEpisode !== null &&
+      item.totalEpisodes > 0 &&
+      watchedEpisode >= item.totalEpisodes;
+    result.push({
+      ...item,
+      watchedEpisode,
+      hasUpdate: item.hasUpdate && !watchedUpToDate,
+    });
+  }
+  return result;
 }
 
 /**

@@ -99,8 +99,18 @@ export async function POST(request: NextRequest) {
       if (!keys.includes(payload.move)) {
         return NextResponse.json({ error: 'move 不在 keys 中' }, { status: 400 });
       }
-      const current = await readUpdatesOrder(username);
-      const next = moveInOrder(current, keys, payload.move, payload.position);
+      const [current, favorites] = await Promise.all([
+        readUpdatesOrder(username),
+        db.getAllFavorites(username),
+      ]);
+      const aliveCurrent = current.filter((key) => key in favorites);
+      const aliveKeys = keys.filter((key) => key in favorites);
+      const next = moveInOrder(
+        aliveCurrent,
+        aliveKeys.includes(payload.move) ? aliveKeys : keys,
+        payload.move,
+        payload.position
+      ).filter((key) => key in favorites || key === payload.move);
       await writeUpdatesOrder(username, next);
       return NextResponse.json(
         { order: next },
